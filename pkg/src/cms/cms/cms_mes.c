@@ -385,7 +385,7 @@ static status_t cms_init_mes_profile_ip(mes_profile_t *profile)
     cms_node_def_t node_def;
     for (uint32 i = 0; i < profile->inst_count; i++) {
         // set lsid
-        profile->inst_lsid[i] = get_config_lsid(i);
+        profile->inst_lsid[i] = (profile->pipe_type == CS_TYPE_TCP && !g_enable_dbstor) ? 0 : get_config_lsid(i);
         OG_LOG_RUN_INF("cms instance %d get lsid 0x%x", i, profile->inst_lsid[i]);
         if (cms_get_node_by_id(i, &node_def) != OG_SUCCESS) {
             OG_LOG_RUN_ERR("node def is invalid ,node_id:%u", i);

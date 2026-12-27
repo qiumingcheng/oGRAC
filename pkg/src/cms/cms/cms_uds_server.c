@@ -363,9 +363,9 @@ status_t cms_uds_srv_recv_msg(socket_t sock, char* msg_buf, uint32 msg_len, bool
     }
     CMS_LOG_DEBUG_INF("recv one msg, sock %d, msg type %u, msg seg %llu", sock, head->msg_type, head->msg_seq);
     if (head->msg_type == CMS_CLI_MSG_REQ_HB) {
-        cms_enque_ex(&g_cms_inst->cli_recv_que, node, CMS_QUE_PRIORITY_HIGH);
+        cms_enque(&g_cms_inst->cli_hb_recv_que, node);
     } else {
-        cms_enque_ex(&g_cms_inst->cli_recv_que, node, CMS_QUE_PRIORITY_NORMAL);
+        cms_enque(&g_cms_inst->cli_recv_que, node);
     }
     
     return OG_SUCCESS;

@@ -87,6 +87,9 @@ typedef struct st_cms_instance {
     cms_que_t               recv_que;
     cms_que_t               send_que;
     cms_que_t               cli_recv_que;
+    // Heartbeat and request workers cannot service each other's messages.
+    // Give each group its own wait queue so signal wakes an eligible worker.
+    cms_que_t               cli_hb_recv_que;
     cms_que_t               cli_send_que;
     cms_que_t               aync_write_que;
     cms_que_t               cmd_recv_que;

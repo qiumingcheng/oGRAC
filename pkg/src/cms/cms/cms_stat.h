@@ -321,6 +321,7 @@ status_t cms_stat_read_from_disk(uint32 node_id, uint32 res_id, cms_res_stat_t**
 status_t cms_stat_write_to_disk(uint32 node_id, uint32 res_id, cms_res_stat_t* stat);
 void cms_stat_set(cms_res_stat_t* res_stat, cms_stat_t new_stat, bool32* isChanged);
 status_t inc_stat_version(void);
+status_t cms_stat_offline_node(uint32 node_id, bool32 *stat_changed);
 status_t cms_vote_disk_init(void);
 status_t cms_exec_res_script(const char* script, const char* arg, uint32 timeout_ms, status_t* result);
 status_t cms_aync_update_res_hb(cms_res_stat_t *res_stat_disk, uint32 res_id);

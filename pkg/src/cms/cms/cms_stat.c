@@ -79,8 +79,6 @@ cms_io_record_wait_t g_cms_io_record_event_wait[CMS_IO_COUNT];
     ((size_t) &(((cms_cluster_stat_t*)NULL)->node_inf[node_id].res_stat[res_id])))
 #define CMS_CUR_RES_STAT_POS(res_id) (CMS_CLUSTER_STAT_OFFSET + \
     ((size_t) &(((cms_cluster_stat_t*)NULL)->node_inf[g_cms_param->node_id].res_stat[res_id])))
-#define CMS_SYNC_CUR_RES_STAT(res_id, res_stat) (stat_write(CMS_RES_STAT_POS(g_cms_param->node_id, (res_id)), \
-    (char*)(res_stat), sizeof(cms_res_stat_t)))
 #define CMS_MASTER_LOCK_POS (CMS_CLUSTER_STAT_OFFSET + OFFSET_OF(cms_cluster_stat_t, cms_lock))
 #define CMS_STAT_LOCK_POS (CMS_CLUSTER_STAT_OFFSET + OFFSET_OF(cms_cluster_stat_t, stat_lock))
 #define CMS_RES_LOCK_POS(res_id) (CMS_CLUSTER_STAT_OFFSET + \
@@ -207,32 +205,68 @@ bool32 cms_check_node_dead(uint32 node_id)
     return OG_TRUE;
 }
 
-static status_t cms_sync_cur_res_stat(uint32 res_id, cms_res_stat_t* res_stat)
+// The local cache is a heartbeat hint, never a source for a returned
+// membership snapshot. Publish it only once the disk operation is complete.
+static uint64 cms_cached_stat_version(void)
 {
-    cms_disk_lock_t *res_stat_lock = cms_get_res_stat_lock(g_cms_param->node_id, res_id);
-    if (cms_disk_lock(res_stat_lock, DISK_LOCK_WAIT_TIMEOUT, DISK_LOCK_WRITE) != OG_SUCCESS) {
-        CMS_LOG_ERR("cms_disk_lock timeout, node_id = %u, res_id = %u.", g_cms_param->node_id, res_id);
+    return __atomic_load_n(&g_stat->head.stat_ver, __ATOMIC_ACQUIRE);
+}
+
+// Lock order: local session (if any), cluster header, node mutex, member
+// disk lock. F_SETLK is per-process: hold the node mutex until unlock, even
+// for reads and heartbeat writes. Optional resources alias the header lock.
+static status_t cms_lock_member(uint32 node_id, uint32 res_id, uint8 type, bool32 header_held)
+{
+    cms_disk_lock_t *lock = cms_get_res_stat_lock(node_id, res_id);
+    if (lock == &g_cms_inst->stat_lock) {
+        return header_held ? OG_SUCCESS : cms_lock_stat(type);
+    }
+    cm_thread_lock(&g_node_lock[node_id]);
+    if (cms_disk_lock(lock, DISK_LOCK_WAIT_TIMEOUT, type) != OG_SUCCESS) {
+        cm_thread_unlock(&g_node_lock[node_id]);
+        CMS_LOG_ERR("member lock failed, node %u, res %u", node_id, res_id);
         return OG_ERROR;
+    }
+    return OG_SUCCESS;
+}
+
+static status_t cms_unlock_member(uint32 node_id, uint32 res_id, uint8 type, bool32 header_held)
+{
+    cms_disk_lock_t *lock = cms_get_res_stat_lock(node_id, res_id);
+    if (lock == &g_cms_inst->stat_lock) {
+        return header_held ? OG_SUCCESS : cms_unlock_stat(type);
+    }
+    status_t ret = cms_disk_unlock(lock, type);
+    cm_thread_unlock(&g_node_lock[node_id]);
+    return ret;
+}
+
+static status_t cms_read_member(uint32 node_id, uint32 res_id, cms_res_stat_t *res_stat, bool32 header_held);
+static status_t cms_begin_stat_change(uint64 *version);
+static status_t cms_end_stat_change(uint64 version, status_t result);
+
+static status_t cms_sync_cur_res_stat(uint32 res_id, cms_res_stat_t *res_stat, uint64 *version)
+{
+    const uint32 node_id = g_cms_param->node_id;
+    OG_RETURN_IFERR(cms_begin_stat_change(version));
+    if (cms_lock_member(node_id, res_id, DISK_LOCK_WRITE, OG_TRUE) != OG_SUCCESS) {
+        return cms_end_stat_change(*version, OG_ERROR);
     }
     CMS_LOG_DEBUG_INF("[CMS] cms sync cur res stat, stat_ver=%llu, node_id=%u, "
                         "res_id=%u, magic=%llu, session_id=%llu, inst_id=%llu, res_type=%s, cur_stat=%d, "
                         "pre_stat=%d, target_stat=%d, work_stat=%u, hb_time=%lld, last_check=%lld, "
                         "last_stat_change=%lld, restart_count=%d, restart_time=%lld, checking=%d.",
-                        g_stat->head.stat_ver, g_cms_param->node_id, res_id, res_stat->magic, res_stat->session_id,
+                        *version, node_id, res_id, res_stat->magic, res_stat->session_id,
                         res_stat->inst_id, res_stat->res_type, res_stat->cur_stat,
                         res_stat->pre_stat, res_stat->target_stat, res_stat->work_stat,
                         res_stat->hb_time, res_stat->last_check, res_stat->last_stat_change,
                         res_stat->restart_count, res_stat->restart_time, res_stat->checking);
 
-    if (stat_write(CMS_RES_STAT_POS(g_cms_param->node_id, (res_id)), (char*)(res_stat),
-        sizeof(cms_res_stat_t)) != OG_SUCCESS) {
-        CMS_LOG_ERR("sync cur res stat failed. node_id = %u, res_id = %u.", g_cms_param->node_id, res_id);
-        cms_disk_unlock(res_stat_lock, DISK_LOCK_WRITE);
-        return OG_ERROR;
+    status_t ret = stat_write(CMS_RES_STAT_POS(node_id, res_id), (char *)res_stat, sizeof(cms_res_stat_t));
+    if (cms_unlock_member(node_id, res_id, DISK_LOCK_WRITE, OG_TRUE) != OG_SUCCESS) {
+        ret = OG_ERROR;
     }
-
-    cms_disk_unlock(res_stat_lock, DISK_LOCK_WRITE);
-    return OG_SUCCESS;
+    return cms_end_stat_change(*version, ret);
 }
 
 status_t cms_is_all_restart(bool32 *all_restart)
@@ -578,6 +612,8 @@ status_t cms_init_stat(void)
         CMS_RLOCK_STAT_LOCK_START, CMS_RLOCK_STAT_LOCK_LEN, g_cms_param->node_id, &g_cms_inst->stat_lock,
         NULL, CMS_DLOCK_THREAD, OG_FALSE));
     if (g_cms_inst->is_server) {
+        // Balance the initial backend unlock with ownership of the thread mutex.
+        cm_thread_lock(&g_cms_inst->stat_lock.tlock);
         cms_disk_unlock(&g_cms_inst->stat_lock, DISK_LOCK_READ);
     }
 
@@ -608,37 +644,48 @@ status_t cms_unlock_stat(uint8 lock_type)
     return cms_disk_unlock(&g_cms_inst->stat_lock, lock_type);
 }
 
-status_t inc_stat_version(void)
+// Reserve the next version before touching membership. The exclusive
+// header lock spans both writes. Failure between them can skip a version,
+// but cannot expose newly written membership under the previous version.
+static status_t cms_begin_stat_change(uint64 *version)
 {
-    status_t ret;
+    cms_cluster_stat_head_t head __attribute__((aligned(512)));
     OG_RETURN_IFERR(cms_lock_stat(DISK_LOCK_WRITE));
-
-    ret = stat_read(CMS_STAT_HEAD_POS, (char*)(&g_stat->head), sizeof(cms_cluster_stat_head_t));
-    if (ret != OG_SUCCESS) {
-        CMS_LOG_ERR("cms read g_stat head failed, g_stat->head.stat_ver = %llu", g_stat->head.stat_ver);
+    if (stat_read(CMS_STAT_HEAD_POS, (char *)&head, sizeof(head)) != OG_SUCCESS ||
+        (head.magic != CMS_STAT_HEAD_MAGIC && (head.magic || head.stat_ver || head.data_ver)) ||
+        head.stat_ver == OG_MAX_UINT64 || head.data_ver == OG_MAX_UINT64) {
+        CMS_LOG_ERR("cannot advance cluster status header");
         (void)cms_unlock_stat(DISK_LOCK_WRITE);
         return OG_ERROR;
     }
-
-    g_stat->head.data_ver++;
-    g_stat->head.stat_ver++;
-    g_stat->head.magic = CMS_STAT_HEAD_MAGIC;
-
-    ret = stat_write(CMS_STAT_HEAD_POS, (char*)(&g_stat->head), sizeof(cms_cluster_stat_head_t));
-    if (ret != OG_SUCCESS) {
-        CMS_LOG_ERR("cms write g_stat head failed, g_stat->head.stat_ver = %llu", g_stat->head.stat_ver);
+    head.data_ver++;
+    head.stat_ver++;
+    head.magic = CMS_STAT_HEAD_MAGIC;
+    if (stat_write(CMS_STAT_HEAD_POS, (char *)&head, sizeof(head)) != OG_SUCCESS) {
+        CMS_LOG_ERR("cannot reserve cluster status version");
         (void)cms_unlock_stat(DISK_LOCK_WRITE);
         return OG_ERROR;
     }
-
-    (void)cms_unlock_stat(DISK_LOCK_WRITE);
-    return ret;
+    *version = head.stat_ver;
+    return OG_SUCCESS;
 }
 
-status_t cms_get_stat_version(uint64* version)
+static status_t cms_end_stat_change(uint64 version, status_t result)
 {
-    *version = g_stat->head.stat_ver;
+    __atomic_store_n(&g_stat->head.stat_ver, version, __ATOMIC_RELEASE);
+    return cms_unlock_stat(DISK_LOCK_WRITE) == OG_SUCCESS ? result : OG_ERROR;
+}
 
+status_t inc_stat_version(void)
+{
+    uint64 version;
+    OG_RETURN_IFERR(cms_begin_stat_change(&version));
+    return cms_end_stat_change(version, OG_SUCCESS);
+}
+
+status_t cms_get_stat_version(uint64 *version)
+{
+    *version = cms_cached_stat_version();
     return OG_SUCCESS;
 }
 
@@ -836,8 +883,9 @@ static status_t cms_check_cluster_reform_stat(uint32 res_id, bool32 *reform_done
     return OG_SUCCESS;
 }
 
-status_t cms_get_cluster_res_list(uint32 res_id, cms_res_status_list_t *stat, bool full_restart)
+static status_t cms_read_cluster_members(uint32 res_id, cms_res_status_list_t *stat, bool full_restart)
 {
+    stat->inst_count = 0;
     uint32 node_count = cms_get_gcc_node_count();
 
     for (uint32 node_id = 0; node_id < node_count; node_id++) {
@@ -847,7 +895,7 @@ status_t cms_get_cluster_res_list(uint32 res_id, cms_res_status_list_t *stat, bo
         }
 
         cms_res_stat_t res_stat;
-        status_t status = get_res_stat(node_id, res_id, &res_stat);
+        status_t status = cms_read_member(node_id, res_id, &res_stat, OG_TRUE);
         if (status == OG_ERROR || (full_restart == OG_FALSE && status == OG_EAGAIN)) {
             return OG_ERROR;
         }
@@ -865,6 +913,34 @@ status_t cms_get_cluster_res_list(uint32 res_id, cms_res_status_list_t *stat, bo
         errno_t ret = strcpy_s(stat->inst_list[stat->inst_count].node_ip, CM_MAX_IP_LEN, node_def.ip);
         MEMS_RETURN_IFERR(ret);
         stat->inst_count++;
+    }
+    return OG_SUCCESS;
+}
+
+static status_t cms_read_stat_version(cms_res_status_list_t *stat)
+{
+    cms_cluster_stat_head_t head __attribute__((aligned(512)));
+    if (stat_read(CMS_STAT_HEAD_POS, (char *)&head, sizeof(head)) != OG_SUCCESS ||
+        head.magic != CMS_STAT_HEAD_MAGIC || head.stat_ver == 0) {
+        CMS_LOG_ERR("invalid cluster status header");
+        return OG_ERROR;
+    }
+    stat->version = head.stat_ver;
+    __atomic_store_n(&g_stat->head.stat_ver, head.stat_ver, __ATOMIC_RELEASE);
+    return OG_SUCCESS;
+}
+
+status_t cms_get_cluster_res_list(uint32 res_id, cms_res_status_list_t *stat, bool full_restart)
+{
+    OG_RETURN_IFERR(cms_lock_stat(DISK_LOCK_READ));
+    status_t ret = cms_read_stat_version(stat);
+    if (ret == OG_SUCCESS) {
+        ret = cms_read_cluster_members(res_id, stat, full_restart);
+    }
+    if (cms_unlock_stat(DISK_LOCK_READ) != OG_SUCCESS || ret != OG_SUCCESS) {
+        stat->inst_count = 0;
+        stat->version = 0;
+        return OG_ERROR;
     }
     return OG_SUCCESS;
 }
@@ -1528,15 +1604,25 @@ static status_t update_res_target_stat(uint32 res_id, cms_stat_t target_stat)
     cms_res_stat_t* res_stat = CMS_CUR_RES_STAT(res_id);
 
     cm_thread_lock(&g_res_session[res_id].lock);
-    res_stat->target_stat = target_stat;
-    if (cms_sync_cur_res_stat(res_id, res_stat) != OG_SUCCESS) {
-        cm_thread_unlock(&g_res_session[res_id].lock);
-        return OG_ERROR;
+    // Target-only changes may not republish a stale in-memory membership.
+    const uint32 node_id = g_cms_param->node_id;
+    cms_res_stat_t current __attribute__((aligned(512)));
+    status_t ret = cms_lock_member(node_id, res_id, DISK_LOCK_WRITE, OG_FALSE);
+    if (ret == OG_SUCCESS) {
+        ret = stat_read(CMS_CUR_RES_STAT_POS(res_id), (char *)&current, sizeof(current));
+        if (ret == OG_SUCCESS) {
+            current.target_stat = target_stat;
+            ret = stat_write(CMS_CUR_RES_STAT_POS(res_id), (char *)&current, sizeof(current));
+        }
+        if (cms_unlock_member(node_id, res_id, DISK_LOCK_WRITE, OG_FALSE) != OG_SUCCESS) {
+            ret = OG_ERROR;
+        }
     }
-
+    if (ret == OG_SUCCESS) {
+        res_stat->target_stat = target_stat;
+    }
     cm_thread_unlock(&g_res_session[res_id].lock);
-
-    return OG_SUCCESS;
+    return ret;
 }
 
 status_t cms_res_started(uint32 res_id)
@@ -1624,20 +1710,10 @@ status_t cms_res_detect_online(uint32 res_id, cms_res_stat_t *old_stat)
     }
 
     CMS_LOG_INF("cms_res_detect_online, res name=%s", res.name);
-    if (cms_sync_cur_res_stat(res_id, res_stat) != OG_SUCCESS) {
-        cm_thread_unlock(&g_res_session[res_id].lock);
-        return OG_ERROR;
-    }
-
-    if (inc_stat_version() != OG_SUCCESS) {
-        CMS_LOG_ERR("cms inc stat version fialed, g_stat->head.stat_ver = %llu", g_stat->head.stat_ver);
-        cm_thread_unlock(&g_res_session[res_id].lock);
-        return OG_ERROR;
-    }
-
-    uint64 version = g_stat->head.stat_ver;
-
+    uint64 version;
+    status_t ret = cms_sync_cur_res_stat(res_id, res_stat, &version);
     cm_thread_unlock(&g_res_session[res_id].lock);
+    OG_RETURN_IFERR(ret);
 
     cms_do_try_master();
 
@@ -1711,28 +1787,16 @@ status_t cms_res_detect_offline(uint32 res_id, cms_res_stat_t *old_stat)
     }
     cms_stat_set(res_stat, CMS_RES_OFFLINE, &is_changed);
     res_stat->restart_count = res.restart_times;
-    if (cms_sync_cur_res_stat(res_id, res_stat) != OG_SUCCESS) {
-        CMS_LOG_ERR("sync curr res stat failed, res id %u, res stat %d", res_id, res_stat->cur_stat);
-        cm_thread_unlock(&g_res_session[res_id].lock);
-        return OG_ERROR;
+    uint64 version;
+    status_t ret = cms_sync_cur_res_stat(res_id, res_stat, &version);
+    if (ret == OG_SUCCESS && cm_strcmpi(res.type, CMS_RES_TYPE_DSS) == 0) {
+        ret = cms_release_dss_master(g_cms_param->node_id);
     }
-    if (cm_strcmpi(res.type, CMS_RES_TYPE_DSS) == 0) {
-        OG_RETURN_IFERR(cms_release_dss_master(g_cms_param->node_id));
-    }
-    // The g_res_session[res_id].lock may not be released due to the iofence failure.
     cm_thread_unlock(&g_res_session[res_id].lock);
+    OG_RETURN_IFERR(ret);
     CMS_SYNC_POINT_GLOBAL_START(CMS_DETECT_OFFLINE_BEFORE_INCVER_ABORT, NULL, 0);
     CMS_SYNC_POINT_GLOBAL_END;
-
-    cm_thread_lock(&g_res_session[res_id].lock);
-    if (inc_stat_version() != OG_SUCCESS) {
-        CMS_LOG_ERR("cms inc stat version fialed, g_stat->head.stat_ver = %llu", g_stat->head.stat_ver);
-        cm_thread_unlock(&g_res_session[res_id].lock);
-        return OG_ERROR;
-    }
-    uint64 version = g_stat->head.stat_ver;
     CMS_LOG_WAR("cms detect res offline, res id %u, res name %s stat ver %llu", res_id, res.name, version);
-    cm_thread_unlock(&g_res_session[res_id].lock);
 
     cms_do_try_master();
     if (res_stat->pre_stat != CMS_RES_UNKNOWN && res_stat->last_check +
@@ -1823,42 +1887,23 @@ status_t cms_res_no_hb(uint32 res_id)
     return OG_SUCCESS;
 }
 
-status_t get_res_stat(uint32 node_id, uint32 res_id, cms_res_stat_t* res_stat)
+static status_t cms_read_member_locked(uint32 node_id, uint32 res_id, cms_res_stat_t *res_stat)
 {
     status_t ret;
     errno_t errcode;
-
-    if (cms_node_is_invalid(node_id)) {
-        CMS_LOG_ERR("invalid node id, node_id=%u", node_id);
-        return OG_ERROR;
-    }
     int retry_count = 0;
-
-    cm_thread_lock(&g_node_lock[node_id]);
-
     cms_res_stat_t res_cur_stat __attribute__((aligned(512)));
-
-    cms_disk_lock_t *res_stat_lock = cms_get_res_stat_lock(node_id, res_id);
-    if (cms_disk_lock(res_stat_lock, DISK_LOCK_WAIT_TIMEOUT, DISK_LOCK_READ) != OG_SUCCESS) {
-        CMS_LOG_ERR("cms_disk_lock timeout.");
-        cm_thread_unlock(&g_node_lock[node_id]);
-        return OG_ERROR;
-    }
 retry:
 
     errcode = memset_s(&res_cur_stat, sizeof(cms_res_stat_t), 0, sizeof(cms_res_stat_t));
     if (errcode != EOK) {
         CMS_LOG_ERR("stat read memset_s failed");
-        cms_disk_unlock(res_stat_lock, DISK_LOCK_READ);
-        cm_thread_unlock(&g_node_lock[node_id]);
         return OG_ERROR;
     }
 
     ret = stat_read(CMS_RES_STAT_POS(node_id, res_id), (char *)&res_cur_stat, sizeof(cms_res_stat_t));
     if (ret != OG_SUCCESS) {
         CMS_LOG_ERR("stat read failed");
-        cms_disk_unlock(res_stat_lock, DISK_LOCK_READ);
-        cm_thread_unlock(&g_node_lock[node_id]);
         return OG_ERROR;
     }
 
@@ -1866,7 +1911,7 @@ retry:
                         "res_id=%u, magic=%llu, session_id=%llu, inst_id=%llu, res_type=%s, cur_stat=%d, "
                         "pre_stat=%d, target_stat=%d, work_stat=%u, hb_time=%lld, last_check=%lld, "
                         "last_stat_change=%lld, restart_count=%d, restart_time=%lld, checking=%d.",
-                        g_stat->head.stat_ver, node_id, res_id, res_cur_stat.magic, res_cur_stat.session_id,
+                        cms_cached_stat_version(), node_id, res_id, res_cur_stat.magic, res_cur_stat.session_id,
                         res_cur_stat.inst_id, res_cur_stat.res_type, res_cur_stat.cur_stat,
                         res_cur_stat.pre_stat, res_cur_stat.target_stat, res_cur_stat.work_stat,
                         res_cur_stat.hb_time, res_cur_stat.last_check, res_cur_stat.last_stat_change,
@@ -1881,7 +1926,7 @@ retry:
                             "res_id=%u, magic=%llu, session_id=%llu, inst_id=%llu, res_type=%s, cur_stat=%d, "
                             "pre_stat=%d, target_stat=%d, work_stat=%u, hb_time=%lld, last_check=%lld, "
                             "last_stat_change=%lld, restart_count=%d, restart_time=%lld, checking=%d.",
-                            g_stat->head.stat_ver, node_id, res_id, res_cur_stat.magic, res_cur_stat.session_id,
+                            cms_cached_stat_version(), node_id, res_id, res_cur_stat.magic, res_cur_stat.session_id,
                             res_cur_stat.inst_id, res_cur_stat.res_type, res_cur_stat.cur_stat,
                             res_cur_stat.pre_stat, res_cur_stat.target_stat, res_cur_stat.work_stat,
                             res_cur_stat.hb_time, res_cur_stat.last_check, res_cur_stat.last_stat_change,
@@ -1891,20 +1936,32 @@ retry:
             CMS_LOG_ERR("retry %d times and failed, get invalid inst_id after stat read. return ERROR.", CMS_READ_RES_STAT_FAILED_RETRY);
             errno_t err = memcpy_s(res_stat, sizeof(cms_res_stat_t), &res_cur_stat, sizeof(cms_res_stat_t));
             MEMS_RETURN_IFERR(err);
-            cms_disk_unlock(res_stat_lock, DISK_LOCK_READ);
-            cm_thread_unlock(&g_node_lock[node_id]);
             return OG_EAGAIN;
         } else {
             goto retry;
         }
     }
-    cms_disk_unlock(res_stat_lock, DISK_LOCK_READ);
 
     errno_t err = memcpy_s(res_stat, sizeof(cms_res_stat_t), &res_cur_stat, sizeof(cms_res_stat_t));
-    cm_thread_unlock(&g_node_lock[node_id]);
     MEMS_RETURN_IFERR(err);
 
     return OG_SUCCESS;
+}
+
+static status_t cms_read_member(uint32 node_id, uint32 res_id, cms_res_stat_t *res_stat, bool32 header_held)
+{
+    if (cms_node_is_invalid(node_id)) {
+        CMS_LOG_ERR("invalid node id, node_id=%u", node_id);
+        return OG_ERROR;
+    }
+    OG_RETURN_IFERR(cms_lock_member(node_id, res_id, DISK_LOCK_READ, header_held));
+    status_t ret = cms_read_member_locked(node_id, res_id, res_stat);
+    return cms_unlock_member(node_id, res_id, DISK_LOCK_READ, header_held) == OG_SUCCESS ? ret : OG_ERROR;
+}
+
+status_t get_res_stat(uint32 node_id, uint32 res_id, cms_res_stat_t *res_stat)
+{
+    return cms_read_member(node_id, res_id, res_stat, OG_FALSE);
 }
 
 void get_cur_res_stat(uint32 res_id, cms_res_stat_t* res_stat)
@@ -1937,7 +1994,7 @@ void cms_stat_set(cms_res_stat_t* res_stat, cms_stat_t new_stat, bool32* isChang
 
         CMS_LOG_INF("resource state changed, version=%lld, res_type=%s, session_id=%lld, inst_id=%lld,"
                     "cur_stat=%s, work_stat=%d, pre_stat=%s, target_stat=%s, hb_time=%s, last_check=%s",
-                    g_stat->head.stat_ver,
+                    cms_cached_stat_version(),
                     res_stat->res_type,
                     res_stat->session_id,
                     res_stat->inst_id,
@@ -1998,7 +2055,7 @@ static status_t cms_res_register_conn(socket_t sock, cms_cli_msg_req_conn_t *req
         OG_THROW_ERROR(ERR_SYSTEM_CALL, err);
         return OG_ERROR;
     }
-    if (cms_sync_cur_res_stat(res_id, res_stat) != OG_SUCCESS) {
+    if (cms_sync_cur_res_stat(res_id, res_stat, version) != OG_SUCCESS) {
         CMS_LOG_ERR("cms sync cur res stat failed");
         cm_thread_unlock(&g_res_session[res_id].lock);
         return OG_ERROR;
@@ -2006,13 +2063,6 @@ static status_t cms_res_register_conn(socket_t sock, cms_cli_msg_req_conn_t *req
     CMS_SYNC_POINT_GLOBAL_START(CMS_REG_ONLINE_BEFORE_INCVER_ABORT, NULL, 0);
     CMS_SYNC_POINT_GLOBAL_END;
 
-    if (inc_stat_version() != OG_SUCCESS) {
-        CMS_LOG_ERR("cms inc stat version failed");
-        cm_thread_unlock(&g_res_session[res_id].lock);
-        return OG_ERROR;
-    }
-
-    *version = g_stat->head.stat_ver;
     g_res_session[res_id].uds_sock = sock;
     g_res_session[res_id].type = CMS_CLI_RES;
     cm_thread_unlock(&g_res_session[res_id].lock);
@@ -2040,7 +2090,7 @@ status_t cms_res_connect(socket_t sock, cms_cli_msg_req_conn_t *req, cms_cli_msg
         res_stat->session_id = res_id;
         g_res_session[res_id].uds_sock = sock;
         g_res_session[res_id].type = CMS_CLI_RES;
-        version = g_stat->head.stat_ver;
+        version = cms_cached_stat_version();
         cm_thread_unlock(&g_res_session[res_id].lock);
     } else {
         // get trigger_version and cur res_stat before set CMS_RES_ONLINE
@@ -2179,22 +2229,10 @@ status_t cms_res_dis_conn(const char* res_type, uint32 inst_id)
         return OG_ERROR;
     }
     
-    ret = cms_sync_cur_res_stat(res_id, res_stat);
-    if (ret != OG_SUCCESS) {
-        CMS_LOG_ERR("sync curr res stat failed, ret %d, res id %u", ret, res_id);
-        cm_thread_unlock(&g_res_session[res_id].lock);
-        return OG_ERROR;
-    }
-
-    ret = inc_stat_version();
-    if (ret != OG_SUCCESS) {
-        CMS_LOG_ERR("inc stat version failed, ret %d", ret);
-        cm_thread_unlock(&g_res_session[res_id].lock);
-        return OG_ERROR;
-    }
-
-    uint64 version = g_stat->head.stat_ver;
+    uint64 version;
+    ret = cms_sync_cur_res_stat(res_id, res_stat, &version);
     cm_thread_unlock(&g_res_session[res_id].lock);
+    OG_RETURN_IFERR(ret);
     cms_do_try_master();
 
     CMS_LOG_INF("res disconnect succ, state changed, version %lld, res_type %s, session_id %lld, inst_id %lld, "
@@ -2219,7 +2257,8 @@ status_t cms_res_set_workstat(const char* res_type, uint32 inst_id, uint8 work_s
     res_stat->work_stat = work_stat;
     res_stat->hb_time = cm_now(); // cluster time
     cms_stat_set(res_stat, CMS_RES_ONLINE, &is_changed);
-    if (cms_sync_cur_res_stat(res_id, res_stat) != OG_SUCCESS) {
+    uint64 version;
+    if (cms_sync_cur_res_stat(res_id, res_stat, &version) != OG_SUCCESS) {
         cm_thread_unlock(&g_res_session[res_id].lock);
         return OG_ERROR;
     }
@@ -2228,13 +2267,6 @@ status_t cms_res_set_workstat(const char* res_type, uint32 inst_id, uint8 work_s
         CMS_SYNC_POINT_GLOBAL_END;
     }
 
-    if (inc_stat_version() != OG_SUCCESS) {
-        CMS_LOG_ERR("cms inc stat version fialed, g_stat->head.stat_ver = %llu", g_stat->head.stat_ver);
-        cm_thread_unlock(&g_res_session[res_id].lock);
-        return OG_ERROR;
-    }
-
-    uint64 version = g_stat->head.stat_ver;
     cm_thread_unlock(&g_res_session[res_id].lock);
 
     CMS_LOG_INF("resource setworkstat, state changed, version=%lld, session_id=%lld, inst_id=%lld, "
@@ -2295,24 +2327,9 @@ status_t cms_stat_chg_notify_to_cms(uint32 res_id, uint64 version)
 
 status_t cms_get_stat_version_ex(uint64 version, cms_res_status_list_t* stat)
 {
-    status_t ret;
-
-    ret = cms_lock_stat(DISK_LOCK_READ);
-    if (ret != OG_SUCCESS) {
-        CMS_LOG_ERR("lock stat failed");
-        return ret;
-    }
-
-    ret = stat_read(CMS_STAT_HEAD_POS, (char*)(&g_stat->head), sizeof(cms_cluster_stat_head_t));
-    if (ret != OG_SUCCESS) {
-        CMS_LOG_ERR("stat read failed");
-        (void)cms_unlock_stat(DISK_LOCK_READ);
-        return OG_ERROR;
-    }
-    stat->version = g_stat->head.stat_ver;
-    (void)cms_unlock_stat(DISK_LOCK_READ);
-
-    return OG_SUCCESS;
+    OG_RETURN_IFERR(cms_lock_stat(DISK_LOCK_READ));
+    status_t ret = cms_read_stat_version(stat);
+    return cms_unlock_stat(DISK_LOCK_READ) == OG_SUCCESS ? ret : OG_ERROR;
 }
 
 status_t cms_get_cluster_stat(uint32 res_id, uint64 version, cms_res_status_list_t* stat_list)
@@ -2332,12 +2349,8 @@ status_t cms_get_cluster_stat(uint32 res_id, uint64 version, cms_res_status_list
     }
     stat_list->master_inst_id = master_node_id;
 
-    ret = cms_get_stat_version_ex(version, stat_list);
-    if (ret != OG_SUCCESS) {
-        CMS_LOG_ERR("get cluster stat version failed, ret %d, res_id %u, version %llu", ret, res_id, version);
-        return ret;
-    }
-
+    // The reformer is elected separately. Membership and its version
+    // come from one header-locked read of the cluster status records.
     ret = cms_get_cluster_res_list(res_id, stat_list, OG_FALSE);
     if (ret != OG_SUCCESS) {
         CMS_LOG_ERR("get cluster stat failed, ret %d, res_id %u", ret, res_id);
@@ -2826,15 +2839,15 @@ status_t cms_aync_update_res_hb(cms_res_stat_t *res_stat_disk, uint32 res_id)
     biqueue_node_t *node_hb_aync = cms_deque(&g_hb_aync_gap_que);
     cm_thread_lock(&g_res_session[res_id].lock);
 
-    cms_disk_lock_t *res_stat_lock = cms_get_res_stat_lock(g_cms_param->node_id, res_id);
-    if (cms_disk_lock(res_stat_lock, DISK_LOCK_WAIT_TIMEOUT, DISK_LOCK_WRITE) != OG_SUCCESS) {
+    const uint32 node_id = g_cms_param->node_id;
+    if (cms_lock_member(node_id, res_id, DISK_LOCK_WRITE, OG_FALSE) != OG_SUCCESS) {
         CMS_LOG_ERR("cms_disk_lock timeout, node_id = %u, res_id = %u.", g_cms_param->node_id, res_id);
         cm_thread_unlock(&g_res_session[res_id].lock);
         return OG_ERROR;
     }
     if (stat_read(CMS_CUR_RES_STAT_POS(res_id), (char *)res_stat_disk, sizeof(cms_res_stat_t)) != OG_SUCCESS) {
         CMS_LOG_ERR("read state fail, node_id=%u, res_id=%u", g_cms_param->node_id, res_id);
-        cms_disk_unlock(res_stat_lock, DISK_LOCK_WRITE);
+        (void)cms_unlock_member(node_id, res_id, DISK_LOCK_WRITE, OG_FALSE);
         cm_thread_unlock(&g_res_session[res_id].lock);
         cms_record_io_aync_hb_gap_end(node_hb_aync, OG_ERROR);
         return OG_ERROR;
@@ -2846,19 +2859,19 @@ status_t cms_aync_update_res_hb(cms_res_stat_t *res_stat_disk, uint32 res_id)
                         "res_id=%u, magic=%llu, session_id=%llu, inst_id=%llu, res_type=%s, cur_stat=%d, "
                         "pre_stat=%d, target_stat=%d, work_stat=%u, hb_time=%lld, last_check=%lld, "
                         "last_stat_change=%lld, restart_count=%d, restart_time=%lld, checking=%d.",
-                        g_stat->head.stat_ver, g_cms_param->node_id, res_id, res_stat_disk->magic, res_stat_disk->session_id,
+                        cms_cached_stat_version(), g_cms_param->node_id, res_id, res_stat_disk->magic, res_stat_disk->session_id,
                         res_stat_disk->inst_id, res_stat_disk->res_type, res_stat_disk->cur_stat,
                         res_stat_disk->pre_stat, res_stat_disk->target_stat, res_stat_disk->work_stat,
                         res_stat_disk->hb_time, res_stat_disk->last_check, res_stat_disk->last_stat_change,
                         res_stat_disk->restart_count, res_stat_disk->restart_time, res_stat_disk->checking);
     if (stat_write(CMS_CUR_RES_STAT_POS(res_id), (char *)res_stat_disk, sizeof(cms_res_stat_t)) != OG_SUCCESS) {
         CMS_LOG_ERR("aync_write res failed, res_id=%u", res_id);
-        cms_disk_unlock(res_stat_lock, DISK_LOCK_WRITE);
+        (void)cms_unlock_member(node_id, res_id, DISK_LOCK_WRITE, OG_FALSE);
         cm_thread_unlock(&g_res_session[res_id].lock);
         cms_record_io_aync_hb_gap_end(node_hb_aync, OG_ERROR);
         return OG_ERROR;
     }
-    cms_disk_unlock(res_stat_lock, DISK_LOCK_WRITE);
+    (void)cms_unlock_member(node_id, res_id, DISK_LOCK_WRITE, OG_FALSE);
     
     cm_thread_unlock(&g_res_session[res_id].lock);
     cms_record_io_aync_hb_gap_end(node_hb_aync, OG_SUCCESS);
@@ -2904,7 +2917,7 @@ status_t cms_stat_read_from_disk(uint32 node_id, uint32 res_id, cms_res_stat_t *
                         "res_id=%u, magic=%llu, session_id=%llu, inst_id=%llu, res_type=%s, cur_stat=%d, "
                         "pre_stat=%d, target_stat=%d, work_stat=%u, hb_time=%lld, last_check=%lld, "
                         "last_stat_change=%lld, restart_count=%d, restart_time=%lld, checking=%d.",
-                        g_stat->head.stat_ver, node_id, res_id, stat->magic, stat->session_id,
+                        cms_cached_stat_version(), node_id, res_id, stat->magic, stat->session_id,
                         stat->inst_id, stat->res_type, stat->cur_stat,
                         stat->pre_stat, stat->target_stat, stat->work_stat,
                         stat->hb_time, stat->last_check, stat->last_stat_change,
@@ -2919,7 +2932,7 @@ status_t cms_stat_write_to_disk(uint32 node_id, uint32 res_id, cms_res_stat_t *s
                         "res_id=%u, magic=%llu, session_id=%llu, inst_id=%llu, res_type=%s, cur_stat=%d, "
                         "pre_stat=%d, target_stat=%d, work_stat=%u, hb_time=%lld, last_check=%lld, "
                         "last_stat_change=%lld, restart_count=%d, restart_time=%lld, checking=%d.",
-                        g_stat->head.stat_ver, node_id, res_id, stat->magic, stat->session_id,
+                        cms_cached_stat_version(), node_id, res_id, stat->magic, stat->session_id,
                         stat->inst_id, stat->res_type, stat->cur_stat,
                         stat->pre_stat, stat->target_stat, stat->work_stat,
                         stat->hb_time, stat->last_check, stat->last_stat_change,
@@ -2930,6 +2943,40 @@ status_t cms_stat_write_to_disk(uint32 node_id, uint32 res_id, cms_res_stat_t *s
         return OG_ERROR;
     }
     return OG_SUCCESS;
+}
+
+static status_t cms_offline_members(uint32 node_id, bool32 *stat_changed)
+{
+    cms_res_t res;
+    for (uint32 res_id = 0; res_id < CMS_MAX_RESOURCE_COUNT; res_id++) {
+        if (cms_get_res_by_id(res_id, &res) != OG_SUCCESS) {
+            continue;
+        }
+
+        CMS_LOG_INF("Update res[%u:%u:%s]", node_id, res_id, res.name);
+        cms_res_stat_t *stat;
+        bool32 is_changed = OG_FALSE;
+        CMS_SYNC_POINT_GLOBAL_START(CMS_RES_OTHER_TO_OFFLINE_ABORT, NULL, 0);
+        CMS_SYNC_POINT_GLOBAL_END;
+        OG_RETURN_IFERR(cms_lock_member(node_id, res_id, DISK_LOCK_WRITE, OG_TRUE));
+        status_t ret = cms_stat_read_from_disk(node_id, res_id, &stat);
+        if (ret == OG_SUCCESS) {
+            cms_stat_set(stat, CMS_RES_OFFLINE, &is_changed);
+            ret = cms_stat_write_to_disk(node_id, res_id, stat);
+        }
+        if (cms_unlock_member(node_id, res_id, DISK_LOCK_WRITE, OG_TRUE) != OG_SUCCESS || ret != OG_SUCCESS) {
+            return OG_ERROR;
+        }
+        *stat_changed |= is_changed;
+    }
+    return OG_SUCCESS;
+}
+
+status_t cms_stat_offline_node(uint32 node_id, bool32 *stat_changed)
+{
+    uint64 version;
+    OG_RETURN_IFERR(cms_begin_stat_change(&version));
+    return cms_end_stat_change(version, cms_offline_members(node_id, stat_changed));
 }
 
 status_t cms_update_disk_hb(void)

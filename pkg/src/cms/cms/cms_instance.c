@@ -66,6 +66,10 @@ static status_t cms_init_queue_and_sync(void)
         CMS_LOG_ERR("cms init cli recv que faild");
         return OG_ERROR;
     }
+    if (cms_init_que(&g_cms_inst->cli_hb_recv_que) != OG_SUCCESS) {
+        CMS_LOG_ERR("cms init client heartbeat queue failed");
+        return OG_ERROR;
+    }
     if (cms_init_que(&g_cms_inst->cli_send_que) != OG_SUCCESS) {
         CMS_LOG_ERR("cms init cli recv que faild");
         return OG_ERROR;

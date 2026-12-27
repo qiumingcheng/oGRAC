@@ -74,50 +74,10 @@ void cms_res_offline_broadcast(uint32 offline_node)
 
 status_t cms_node_all_res_offline(uint32 node_id, bool32 *stat_changed)
 {
-    cms_res_t res;
-    for (uint32 res_id = 0; res_id < CMS_MAX_RESOURCE_COUNT; res_id++) {
-        if (cms_get_res_by_id(res_id, &res) != OG_SUCCESS) {
-            continue;
-        }
-
-        CMS_LOG_INF("Update res[%u:%u:%s]", node_id, res_id, res.name);
-        cms_res_stat_t *stat;
-        bool32 is_changed = OG_FALSE;
-        CMS_SYNC_POINT_GLOBAL_START(CMS_RES_OTHER_TO_OFFLINE_ABORT, NULL, 0);
-        CMS_SYNC_POINT_GLOBAL_END;
-        cm_thread_lock(&g_node_lock[node_id]);
-        cms_disk_lock_t *res_stat_lock = cms_get_res_stat_lock(node_id, res_id);
-        if (cms_disk_lock(res_stat_lock, DISK_LOCK_WAIT_TIMEOUT, DISK_LOCK_WRITE) != OG_SUCCESS) {
-            CMS_LOG_ERR("cms_disk_lock timeout.");
-            cm_thread_unlock(&g_node_lock[node_id]);
-            return OG_ERROR;
-        }
-        if (cms_stat_read_from_disk(node_id, res_id, &stat) != OG_SUCCESS) {
-            cms_disk_unlock(res_stat_lock, DISK_LOCK_WRITE);
-            CMS_LOG_ERR("cms_stat_read_from_disk failed.");
-            cm_thread_unlock(&g_node_lock[node_id]);
-            return OG_ERROR;
-        }
-        cms_stat_set(stat, CMS_RES_OFFLINE, &is_changed);
-        if (cms_stat_write_to_disk(node_id, res_id, stat) != OG_SUCCESS) {
-            cms_disk_unlock(res_stat_lock, DISK_LOCK_WRITE);
-            CMS_LOG_ERR("cms_stat_write_to_disk failed.");
-            cm_thread_unlock(&g_node_lock[node_id]);
-            return OG_ERROR;
-        }
-        cms_disk_unlock(res_stat_lock, DISK_LOCK_WRITE);
-        *stat_changed |= is_changed;
-        cm_thread_unlock(&g_node_lock[node_id]);
-    }
+    OG_RETURN_IFERR(cms_stat_offline_node(node_id, stat_changed));
     CMS_SYNC_POINT_GLOBAL_START(CMS_SET_OTHER_NODE_OFFLINE_BEFORE_INCVER_ABORT, NULL, 0);
     CMS_SYNC_POINT_GLOBAL_END;
-    
     cms_do_try_master();
-    if (inc_stat_version() != OG_SUCCESS) {
-        CMS_LOG_ERR("cms inc stat version fialed");
-        return OG_ERROR;
-    }
-    
     return OG_SUCCESS;
 }
 

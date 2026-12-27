@@ -4540,7 +4540,7 @@ void cms_uds_hb_entry(thread_t* thread)
 
     CMS_LOG_INF("start uds hb entry thread");
     while (!thread->closed) {
-        node = cms_deque_ex(&g_cms_inst->cli_recv_que, CMS_QUE_PRIORITY_HIGH);
+        node = cms_deque(&g_cms_inst->cli_hb_recv_que);
         if (node == NULL) {
             continue;
         }
@@ -4570,7 +4570,7 @@ void cms_uds_worker_entry(thread_t* thread)
 
     CMS_LOG_DEBUG_INF("start uds worker entry thread");
     while (!thread->closed) {
-        node = cms_deque_ex(&g_cms_inst->cli_recv_que, CMS_QUE_PRIORITY_NORMAL);
+        node = cms_deque(&g_cms_inst->cli_recv_que);
         if (node == NULL) {
             continue;
         }
