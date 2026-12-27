@@ -2287,6 +2287,7 @@ void cms_proc_msg_req_dis_conn(cms_packet_head_t *msg)
     res->head.src_node = g_cms_param->node_id;
     res->head.msg_size = sizeof(cms_cli_msg_res_dis_conn_t);
     res->head.msg_type = CMS_CLI_MSG_RES_DIS_CONN;
+    res->head.uds_sid = msg->uds_sid;
     res->head.msg_version = CMS_MSG_VERSION;
     res->head.msg_seq = cm_now();
     res->head.src_msg_seq = req->head.msg_seq;
@@ -2331,6 +2332,7 @@ void cms_proc_msg_req_set_work_stat(cms_packet_head_t *msg)
     res->head.src_node = g_cms_param->node_id;
     res->head.msg_size = sizeof(cms_cli_msg_res_set_work_stat_t);
     res->head.msg_type = CMS_CLI_MSG_RES_SET_WORK_STAT;
+    res->head.uds_sid = msg->uds_sid;
     res->head.msg_version = CMS_MSG_VERSION;
     res->head.msg_seq = cm_now();
     res->head.src_msg_seq = req->head.msg_seq;
@@ -2361,6 +2363,9 @@ void cms_proc_msg_req_stat_chg(cms_packet_head_t* msg)
     res->head.src_node = g_cms_param->node_id;
     res->head.msg_size = sizeof(cms_cli_msg_res_stat_chg_t);
     res->head.msg_type = CMS_CLI_MSG_RES_STAT_CHG;
+    // This notification comes from a CMS broadcast, not a client request.
+    // cms_res_register_conn assigns the resource ID as its local UDS session.
+    res->head.uds_sid = req->res_id;
     res->head.src_msg_seq = req->head.msg_seq;
     res->head.msg_version = CMS_MSG_VERSION;
     res->head.msg_seq = cm_now();
@@ -2400,6 +2405,7 @@ void cms_proc_msg_req_stat_chg_new(cms_packet_head_t* msg)
     res->head.src_node = g_cms_param->node_id;
     res->head.msg_size = sizeof(cms_cli_msg_res_stat_chg_t);
     res->head.msg_type = CMS_CLI_MSG_RES_STAT_CHG;
+    res->head.uds_sid = new_req->res_id;
     res->head.src_msg_seq = new_req->head.msg_seq;
     res->head.msg_version = CMS_MSG_VERSION;
     res->head.msg_seq = cm_now();
@@ -2448,6 +2454,7 @@ void cms_proc_msg_req_cli_hb(cms_packet_head_t* msg)
     res->head.src_node = g_cms_param->node_id;
     res->head.msg_size = sizeof(cms_cli_msg_res_hb_t);
     res->head.msg_type = CMS_CLI_MSG_RES_HB;
+    res->head.uds_sid = msg->uds_sid;
     res->head.src_msg_seq = req->head.msg_seq;
     res->head.msg_version = CMS_MSG_VERSION;
     res->head.msg_seq = cm_now();
@@ -2494,6 +2501,7 @@ void cms_proc_msg_req_get_cluster_res_stat(cms_packet_head_t* msg)
     res->head.src_node = g_cms_param->node_id;
     res->head.msg_size = sizeof(cms_cli_msg_res_get_res_stat_t);
     res->head.msg_type = CMS_CLI_MSG_RES_GET_RES_STAT;
+    res->head.uds_sid = msg->uds_sid;
     res->head.src_msg_seq = req->head.msg_seq;
     res->head.msg_version = CMS_MSG_VERSION;
     res->head.msg_seq = cm_now();
@@ -2544,6 +2552,7 @@ void cms_proc_msg_req_set_res_data(cms_packet_head_t* msg)
     res->head.src_node = g_cms_param->node_id;
     res->head.msg_size = sizeof(cms_cli_msg_res_set_data_t);
     res->head.msg_type = CMS_CLI_MSG_RES_SET_RES_DATA;
+    res->head.uds_sid = msg->uds_sid;
     res->head.msg_version = CMS_MSG_VERSION;
     res->head.msg_seq = cm_now();
     res->head.src_msg_seq = req->head.msg_seq;
@@ -2592,6 +2601,7 @@ void cms_proc_msg_req_get_res_data(cms_packet_head_t* msg)
     res->head.src_node = g_cms_param->node_id;
     res->head.msg_size = sizeof(cms_cli_msg_res_get_data_t) - (sizeof(res->data) - res->data_size);
     res->head.msg_type = CMS_CLI_MSG_RES_GET_RES_DATA;
+    res->head.uds_sid = msg->uds_sid;
     res->head.msg_version = CMS_MSG_VERSION;
     res->head.msg_seq = cm_now();
     res->head.src_msg_seq = req->head.msg_seq;
